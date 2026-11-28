@@ -97,6 +97,10 @@ Os monitores ficam no Netlify Blobs e rodam mesmo com o navegador fechado. Não 
 
 https://validaurl.biazin.com.br/sobre/ é uma landing estática (`web/public/sobre/`) e a única parte indexável do site. O portão deixa passar sem cookie só `/sobre/`, `/robots.txt` e `/sitemap.xml`, e troca o `X-Robots-Tag` de `/sobre/` para `index, follow`. O app (`/`) e as Functions (`/api/*`) continuam atrás do portão. O `sitemap.xml` lista só `/sobre/`.
 
+### Estatísticas de acesso
+
+O app (`/`) e a landing (`/sobre/`) carregam o beacon do Cloudflare Web Analytics (sem cookies; o token do site é público). A CSP em `web/netlify.toml` libera só `https://static.cloudflareinsights.com` em `script-src` (além do cdnjs) e `https://cloudflareinsights.com` em `connect-src`; `web/test/analytics.test.ts` confere. A mudança entrou sem trocar o número da versão, porque o teste de paridade (`tests/teste_cli_versao.py`) exige web = desktop.
+
 ### Variáveis no Netlify
 
 | Variável | Para quê |
