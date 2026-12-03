@@ -33,7 +33,7 @@ const LIVRES = /^\/(robots\.txt|sitemap\.xml|favicon\.ico|favicon\.svg|manifest\
 
 // Landing de apresentacao (indexavel): so' estes arquivos estaticos, sem dar
 // acesso ao app nem as Functions.
-const SOBRE = /^\/sobre(\/|\/index\.html|\/sobre\.css)?$/;
+const SOBRE = /^\/sobre(\/|\/index\.html|\/sobre\.css|\/og\.png)?$/;
 
 const CSP_PORTAO = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
   + "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";

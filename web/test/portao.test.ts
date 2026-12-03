@@ -151,7 +151,7 @@ test("Edge Function: desafio, verificação, cookie e passagem", { timeout: 60_0
   assert.equal(c.chamou(), false, "sem escapar pela lista de livres");
   // 4b. Landing /sobre/ e sitemap passam sem cookie (indexaveis); /sobre/ perde o noindex.
   const GOOGLEBOT = { "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", accept: "text/html" };
-  for (const livre of ["/sobre/", "/sobre", "/sobre/index.html", "/sobre/sobre.css", "/sitemap.xml"]) {
+  for (const livre of ["/sobre/", "/sobre", "/sobre/index.html", "/sobre/sobre.css", "/sobre/og.png", "/sitemap.xml"]) {
     c = contexto();
     r = await portao(new Request("https://site.exemplo" + livre, { headers: GOOGLEBOT }), c.ctx);
     assert.equal(c.chamou(), true, livre);
