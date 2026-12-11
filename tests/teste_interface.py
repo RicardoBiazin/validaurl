@@ -116,7 +116,11 @@ class TesteJanela(unittest.TestCase):
                         enderecos=[{"ip": "8.8.8.8", "ptr": "dns.google",
                                     "geo": {"country": "Brasil", "regionName": "SP", "city": "São Paulo",
                                             "lat": -23.5, "lon": -46.6, "isp": "X", "as": "AS1"}}],
-                        avisos=["<script>alerta()</script>"])
+                        avisos=["<script>alerta()</script>"],
+                        titular={"nome": "Dono <b>Ltda</b>", "organizacao": "", "documento": "CNPJ 12.345.678/0001-99",
+                                 "responsavel": "", "email": "dono@x.com", "telefone": "", "endereco": "", "pais": "BR",
+                                 "contato": "javascript:alert(1)", "oculto": True, "fonte": "rdap.registro.br"},
+                        contatos=[{"papel": "Abuso", "nome": "Abuse", "email": "abuse@x.com", "telefone": ""}])
         self.j._mostrar_whois(rel, "")
         self.assertEqual(self.j.cb_ip_whois.count(), 1)
         self.assertTrue(self.j.bt_mapa_whois.isEnabled())
@@ -125,6 +129,12 @@ class TesteJanela(unittest.TestCase):
         self.assertIn("Google LLC", texto)
         self.assertIn("<script>alerta()</script>", texto, "texto vindo da rede aparece como texto")
         self.assertNotIn("<script>", self.j.txt_whois.toHtml().lower())
+        self.assertIn("Titular (dono da rede)", texto)
+        self.assertIn("Dono <b>Ltda</b>", texto)
+        self.assertIn("CNPJ 12.345.678/0001-99", texto)
+        self.assertIn("ocultos por privacidade", texto)
+        self.assertIn("Abuso: Abuse · abuse@x.com", texto)
+        self.assertNotIn("javascript", self.j.txt_whois.toHtml().lower(), "link de contato só http(s)")
         self.j._mostrar_whois(None, "timeout")
         self.assertIn("timeout", self.j.txt_whois.toPlainText())
         self.assertTrue(self.j.bt_whois.isEnabled())

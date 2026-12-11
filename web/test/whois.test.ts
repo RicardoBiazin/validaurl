@@ -1,7 +1,13 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { classificarAlvo, consultarWhois, dadosDoh, nomeReverso } from "../servidor/whois.ts";
+import {
+  classificarAlvo, consultarWhois, dadosDoh, jsonSeguro, linkRegistrador, nomeReverso, resumoContatos, resumoTitular,
+  trocarBuscaRegistrador, urlRdapSegura,
+} from "../servidor/whois.ts";
 
+const vcard = (...campos: unknown[]) => ["vcard", [["version", {}, "text", "4.0"], ...campos]];
+
+// Registro.br: o titular vem no próprio registro, com CPF/CNPJ e contatos aninhados.
 const RDAP_DOMINIO = {
   ldhName: "EXEMPLO.COM.BR",
   status: ["client transfer prohibited"],
@@ -11,10 +17,48 @@ const RDAP_DOMINIO = {
     { eventAction: "last changed", eventDate: "2026-01-10T00:00:00Z" },
   ],
   nameservers: [{ ldhName: "NS1.EXEMPLO.NET" }],
-  entities: [{ roles: ["registrar"], vcardArray: ["vcard", [["fn", {}, "text", "Registro Exemplo Ltda"]]] }],
+  links: [{ rel: "self", href: "https://rdap.registro.br/domain/exemplo.com.br" }],
+  entities: [
+    { roles: ["registrar"], vcardArray: ["vcard", [["fn", {}, "text", "Registro Exemplo Ltda"]]] },
+    { roles: ["registrant"], legalRepresentative: "Fulana de Tal",
+      publicIds: [{ type: "cnpj", identifier: "12.345.678/0001-99" }],
+      vcardArray: vcard(["fn", {}, "text", "Empresa Exemplo Ltda"], ["adr", {}, "text", ["", "", "", "", "", "", "BR"]]),
+      entities: [{ roles: ["administrative"],
+        vcardArray: vcard(["fn", {}, "text", "Fulana de Tal"], ["email", {}, "text", "fulana@exemplo.com.br"]) }] },
+    { roles: ["technical"], vcardArray: vcard(["fn", {}, "text", "Suporte"], ["email", {}, "text", "ti@exemplo.com.br"]) },
+  ],
+};
+// .com: o registro só tem o registrador e o link "related" para o RDAP dele.
+const LINK_REGISTRADOR = "https://rdap.registrador.net/rdap/domain/EXEMPLO.COM";
+const RDAP_COM = {
+  ldhName: "EXEMPLO.COM",
+  links: [{ rel: "self", href: "https://rdap.verisign.com/com/v1/domain/EXEMPLO.COM" },
+    { rel: "related", type: "application/rdap+json", href: LINK_REGISTRADOR }],
+  entities: [{ roles: ["registrar"], vcardArray: vcard(["fn", {}, "text", "Registrador Inc."]),
+    entities: [{ roles: ["abuse"], vcardArray: vcard(["email", {}, "text", "abuse@reg.net"]) }] }],
+};
+const RDAP_REGISTRADOR = {
+  entities: [
+    { roles: ["registrant"], vcardArray: vcard(["fn", {}, "text", "Domain Administrator"],
+      ["org", {}, "text", "Exemplo Company"], ["adr", {}, "text", ["", "", "620 8th Avenue", "New York", "NY", "10018", ""]],
+      ["email", {}, "text", "hostmaster@exemplo.com"], ["tel", {}, "uri", "tel:+1.2125551234"],
+      ["contact-uri", {}, "uri", "https://rdap.registrador.net/contato/exemplo.com"]) },
+    { roles: ["technical"], vcardArray: vcard(["fn", {}, "text", "Hostmaster"], ["email", {}, "text", "hostmaster@exemplo.com"]) },
+    { roles: ["registrar"], vcardArray: vcard(["fn", {}, "text", "Registrador Inc."]),
+      entities: [{ roles: ["abuse"], vcardArray: vcard(["email", {}, "text", "abuse@reg.net"]) }] },
+  ],
+};
+const REGISTRANTE_OCULTO = {
+  roles: ["registrant"], remarks: [{ title: "REDACTED FOR PRIVACY" }],
+  vcardArray: vcard(["fn", {}, "text", "REDACTED REGISTRANT"], ["org", {}, "text", "REDACTED FOR PRIVACY"],
+    ["adr", {}, "text", ["", "", ["DATA REDACTED", "DATA REDACTED"], "REDACTED FOR PRIVACY", "CA", "REDACTED FOR PRIVACY", ""]],
+    ["email", {}, "text", "REDACTED FOR PRIVACY"], ["contact-uri", {}, "uri", "https://contato.reg.net/exemplo.com"]),
 };
 const RDAP_IP = { name: "GOOGLE", country: "US", startAddress: "8.8.8.0", endAddress: "8.8.8.255",
-  entities: [{ roles: ["registrant"], vcardArray: ["vcard", [["fn", {}, "text", "Google LLC"]]] }] };
+  links: [{ rel: "self", href: "https://rdap.arin.net/registry/ip/8.8.8.8" }],
+  entities: [{ roles: ["registrant"], vcardArray: vcard(["fn", {}, "text", "Google LLC"],
+    ["adr", { label: "1600 Amphitheatre Parkway\nMountain View\nCA" }, "text", ["", "", "", "", "", "", ""]]),
+  entities: [{ roles: ["abuse"], vcardArray: vcard(["fn", {}, "text", "Abuse"], ["email", {}, "text", "network-abuse@google.com"]) }] }] };
 const GEO = { status: "success", country: "Brasil", regionName: "São Paulo", city: "São Paulo", lat: -23.55,
   lon: -46.63, isp: "Provedor X", org: "", as: "AS1 Teste" };
 
@@ -25,6 +69,7 @@ before(() => {
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     if (url.host === "rdap.org" && url.pathname === "/domain/exemplo.com.br") return Response.json(RDAP_DOMINIO);
+    if (url.host === "rdap.org" && url.pathname === "/domain/exemplo.com") return Response.json(RDAP_COM);
     if (url.host === "rdap.org" && url.pathname === "/ip/8.8.8.8") return Response.json(RDAP_IP);
     if (url.host === "rdap.org") return new Response("não achei", { status: 404 });
     if (url.host === "cloudflare-dns.com") {
@@ -75,7 +120,68 @@ test("consulta de domínio: RDAP, DNS, PTR e geolocalização", async () => {
   assert.deepEqual([rel.enderecos[0].ip, rel.enderecos[0].ptr], ["8.8.8.8", "dns.google"]);
   assert.equal(rel.enderecos[0].geo?.city, "São Paulo");
   assert.deepEqual(rel.avisos, []);
+  // Titular do .br vem do próprio registro, com CNPJ e responsável (igual ao desktop).
+  const t = rel.titular!;
+  assert.deepEqual([t.nome, t.documento, t.responsavel, t.pais, t.fonte, t.oculto],
+    ["Empresa Exemplo Ltda", "CNPJ 12.345.678/0001-99", "Fulana de Tal", "BR", "rdap.registro.br", false]);
+  assert.deepEqual(rel.contatos.map((c) => c.papel), ["Administrativo", "Técnico"]);
+  assert.equal(rel.contatos[0].email, "fulana@exemplo.com.br");
   for (const k of Object.keys(dns)) delete dns[k];
+});
+
+test("gTLD: titular vem do RDAP do registrador", async () => {
+  const pedidos: string[] = [];
+  trocarBuscaRegistrador(async (url) => {
+    pedidos.push(url);
+    return { dados: RDAP_REGISTRADOR, erro: "" };
+  });
+  try {
+    const rel = await consultarWhois("exemplo.com");
+    const t = rel.titular!;
+    assert.deepEqual([t.nome, t.organizacao, t.email, t.telefone],
+      ["Domain Administrator", "Exemplo Company", "hostmaster@exemplo.com", "+1.2125551234"]);
+    assert.equal(t.endereco, "620 8th Avenue, New York, NY, 10018");
+    assert.equal(t.contato, "https://rdap.registrador.net/contato/exemplo.com");
+    assert.equal(t.fonte, "rdap.registrador.net");
+    assert.deepEqual(rel.contatos, [{ papel: "Técnico", nome: "Hostmaster", email: "hostmaster@exemplo.com", telefone: "" }],
+      "abuso do registrador fica de fora");
+    assert.deepEqual(pedidos, [LINK_REGISTRADOR]);
+    trocarBuscaRegistrador(async () => ({ dados: null, erro: "HTTP 503" }));
+    const falha = await consultarWhois("exemplo.com");
+    assert.equal(falha.titular, null);
+    assert.ok(falha.avisos.some((a) => a.includes("rdap.registrador.net") && a.includes("HTTP 503")), falha.avisos.join());
+  } finally {
+    trocarBuscaRegistrador(null);
+  }
+});
+
+test("titular oculto por privacidade, link perigoso e vCard quebrado", () => {
+  const t = resumoTitular(REGISTRANTE_OCULTO, "rdap.reg.net");
+  assert.equal(t.oculto, true);
+  assert.deepEqual([t.nome, t.organizacao, t.email, t.endereco], ["", "", "", "CA"]);
+  assert.equal(t.contato, "https://contato.reg.net/exemplo.com");
+  const ruim = resumoTitular({ publicIds: [{ type: "IANA Registrar ID", identifier: "292" }],
+    vcardArray: vcard(["fn", {}, "text", "Dono"], ["contact-uri", {}, "uri", "javascript:alert(1)"], ["tel"], "lixo",
+      ["email", "x", "text", "dono@x.com"]) }, "x");
+  assert.deepEqual([ruim.nome, ruim.contato, ruim.documento, ruim.email], ["Dono", "", "", "dono@x.com"]);
+  assert.equal(resumoTitular({ vcardArray: "quebrado" }, "x").nome, "");
+  const repetidos = resumoContatos({ entities: [...RDAP_REGISTRADOR.entities, ...RDAP_REGISTRADOR.entities] });
+  assert.deepEqual(repetidos.map((c) => c.papel), ["Técnico"]);
+});
+
+test("link do registrador só se for https com nome de domínio público", async () => {
+  for (const boa of ["https://rdap.markmonitor.com/rdap/domain/X.COM", "https://rdap.godaddy.com:443/v1/domain/x"]) {
+    assert.ok(urlRdapSegura(boa), boa);
+  }
+  for (const ruim of ["http://rdap.x.com/domain/a", "https://10.0.0.1/domain/a", "https://[::1]/domain/a",
+    "https://localhost/domain/a", "https://rdap.empresa.internal/domain/a", "https://user:senha@rdap.x.com/domain/a",
+    "https://rdap.x.com:8443/domain/a", "file:///c:/windows", "javascript:alert(1)", "", "https://0x7f.1/",
+    "https://169.254.169.254/latest/meta-data/"]) {
+    assert.ok(!urlRdapSegura(ruim), ruim);
+    assert.equal((await jsonSeguro(ruim, 1000)).erro, "endereço recusado", ruim);
+  }
+  assert.equal(linkRegistrador(RDAP_COM), LINK_REGISTRADOR);
+  assert.equal(linkRegistrador({ links: [{ rel: "related", type: "application/rdap+json", href: "https://169.254.169.254/" }] }), "");
 });
 
 test("consulta de IP e domínio sem registro", async () => {
@@ -83,6 +189,9 @@ test("consulta de IP e domínio sem registro", async () => {
   assert.equal(ip.ip?.organizacao, "Google LLC");
   assert.equal(ip.ip?.faixa, "8.8.8.0 – 8.8.8.255");
   assert.equal(ip.enderecos[0].geo?.lat, -23.55);
+  assert.equal(ip.titular?.endereco, "1600 Amphitheatre Parkway, Mountain View, CA");
+  assert.equal(ip.titular?.fonte, "rdap.arin.net");
+  assert.equal(ip.contatos[0].email, "network-abuse@google.com");
   const sem = await consultarWhois("nao-existe.com.br");
   assert.equal(sem.dominio, null);
   assert.ok(sem.avisos.some((a) => a.includes("RDAP")));

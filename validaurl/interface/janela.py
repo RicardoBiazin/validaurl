@@ -75,6 +75,7 @@ def _html_whois(rel) -> str:
                       f"<li>Organização: {e(i['organizacao'] or '—')}</li>"
                       f"<li>País: {e(i['pais'] or '—')}</li>"
                       f"<li>Faixa: {e(i['faixa'] or '—')}</li></ul>")
+    partes.append(_html_titular(rel))
     if rel.dns:
         partes.append("<b>Registros DNS</b><ul>")
         for tipo, valores in rel.dns.items():
@@ -94,6 +95,36 @@ def _html_whois(rel) -> str:
     partes.append("</ul>")
     for aviso in rel.avisos:
         partes.append(f"<p><i>{e(aviso)}</i></p>")
+    return "".join(partes)
+
+
+def _html_titular(rel) -> str:
+    """Titular (dono) e contatos do RDAP. O link de contato só entra se for http(s)."""
+    e = html.escape
+    t, partes = rel.titular, []
+    if t:
+        de = "do domínio" if rel.tipo == "dominio" else "da rede"
+        partes.append(f"<b>Titular (dono {de})</b><ul>")
+        campos = (("Nome", t["nome"]), ("Organização", t["organizacao"]), ("Documento", t["documento"]),
+                  ("Responsável", t["responsavel"]), ("E-mail", t["email"]), ("Telefone", t["telefone"]),
+                  ("Endereço", t["endereco"]), ("País", t["pais"]))
+        visiveis = [(r, v) for r, v in campos if v]
+        partes += [f"<li>{r}: {e(v)}</li>" for r, v in visiveis]
+        if t["oculto"]:
+            partes.append("<li><i>Dados do titular ocultos por privacidade (LGPD/GDPR)"
+                          + (": só o que aparece acima é público." if visiveis else ".") + "</i></li>")
+        elif not visiveis:
+            partes.append("<li>Sem dados públicos do titular.</li>")
+        if t["contato"].lower().startswith(("https://", "http://")):
+            partes.append(f'<li>Falar com o titular: <a href="{e(t["contato"], quote=True)}">'
+                          f'{e(t["contato"])}</a></li>')
+        partes.append(f"<li>Fonte: {e(t['fonte'])}</li></ul>")
+    if rel.contatos:
+        partes.append("<b>Contatos</b><ul>")
+        for c in rel.contatos:
+            dados = " · ".join(x for x in (c["nome"], c["email"], c["telefone"]) if x)
+            partes.append(f"<li>{e(c['papel'])}: {e(dados)}</li>")
+        partes.append("</ul>")
     return "".join(partes)
 
 
@@ -571,8 +602,9 @@ class JanelaPrincipal(QMainWindow):
         self._enderecos_whois: list[dict] = []
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.addWidget(_descricao("Mostra quem registrou o domínio, até quando vence, os servidores DNS, os IPs "
-                                 "e onde ficam os servidores no mapa. Aceita um domínio (exemplo.com.br) ou um IP."))
+        lay.addWidget(_descricao("Mostra o titular (dono) e o registrador do domínio, até quando vence, os "
+                                 "servidores DNS, os IPs e onde ficam os servidores no mapa. Aceita um domínio "
+                                 "(exemplo.com.br) ou um IP."))
         linha = QHBoxLayout()
         self.ed_whois = QLineEdit()
         self.ed_whois.setPlaceholderText("exemplo.com.br  ou  8.8.8.8")
@@ -584,6 +616,8 @@ class JanelaPrincipal(QMainWindow):
         lay.addLayout(linha)
         self.txt_whois = QTextBrowser()
         self.txt_whois.setOpenExternalLinks(False)
+        self.txt_whois.setOpenLinks(False)
+        self.txt_whois.anchorClicked.connect(self._abrir_link_whois)
         lay.addWidget(self.txt_whois, 1)
         linha = QHBoxLayout()
         linha.addWidget(QLabel("Endereço no mapa:"))
@@ -637,6 +671,12 @@ class JanelaPrincipal(QMainWindow):
             self.cb_ip_whois.addItem(end["ip"] + (f" — {onde}" if onde else ""), i)
         self.cb_ip_whois.blockSignals(False)
         self._atualizar_mapa_whois()
+
+    @staticmethod
+    def _abrir_link_whois(url: QUrl):
+        # Link vindo do RDAP (formulário de contato do titular): só http(s) vai para o navegador.
+        if url.scheme().lower() in ("http", "https"):
+            QDesktopServices.openUrl(url)
 
     def _geo_whois(self, indice: int) -> dict | None:
         if 0 <= indice < len(self._enderecos_whois):

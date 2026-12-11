@@ -41,6 +41,41 @@ function onde(g: Endereco["geo"]): string {
   return [g?.city, g?.regionName, g?.country].filter(Boolean).join(", ");
 }
 
+/** Titular (dono) e contatos. O link de contato só vira <a> se for http(s). */
+function renderizarTitular(rel: Relatorio, alvo: HTMLElement) {
+  const t = rel.titular;
+  if (t) {
+    const ul = el("ul");
+    const campos: [string, string][] = [["Nome", t.nome], ["Organização", t.organizacao], ["Documento", t.documento],
+      ["Responsável", t.responsavel], ["E-mail", t.email], ["Telefone", t.telefone], ["Endereço", t.endereco],
+      ["País", t.pais]];
+    const visiveis = campos.filter(([, v]) => v);
+    for (const [r, v] of visiveis) ul.append(item(r, v));
+    if (t.oculto) {
+      ul.append(el("li", "Dados do titular ocultos por privacidade (LGPD/GDPR)" +
+        (visiveis.length ? ": só o que aparece acima é público." : "."), "discreto"));
+    } else if (!visiveis.length) {
+      ul.append(el("li", "Sem dados públicos do titular.", "discreto"));
+    }
+    if (/^https?:\/\//i.test(t.contato)) {
+      const li = el("li");
+      const a = el("a", t.contato) as HTMLAnchorElement;
+      a.href = t.contato;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      li.append(el("strong", "Falar com o titular: "), a);
+      ul.append(li);
+    }
+    ul.append(item("Fonte", t.fonte));
+    alvo.append(el("h4", `Titular (dono ${rel.tipo === "dominio" ? "do domínio" : "da rede"})`), ul);
+  }
+  if (rel.contatos?.length) {
+    const ul = el("ul");
+    for (const c of rel.contatos) ul.append(item(c.papel, [c.nome, c.email, c.telefone].filter(Boolean).join(" · ")));
+    alvo.append(el("h4", "Contatos"), ul);
+  }
+}
+
 export function renderizar(rel: Relatorio, alvo: HTMLElement) {
   alvo.replaceChildren(el("h3", rel.alvo));
   if (rel.dominio) {
@@ -57,6 +92,7 @@ export function renderizar(rel: Relatorio, alvo: HTMLElement) {
     ul.append(item("Nome", i.nome), item("Organização", i.organizacao), item("País", i.pais), item("Faixa", i.faixa));
     alvo.append(el("h4", "Rede (RDAP)"), ul);
   }
+  renderizarTitular(rel, alvo);
   if (Object.keys(rel.dns).length) {
     const ul = el("ul");
     for (const [tipo, valores] of Object.entries(rel.dns)) ul.append(item(tipo, valores.join(", ")));

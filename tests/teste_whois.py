@@ -3,13 +3,24 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx  # noqa: E402
 
-from validaurl.whois import classificar_alvo, consultar, dados_doh, resumo_rdap_dominio  # noqa: E402
+from validaurl import whois  # noqa: E402
+from validaurl.whois import (  # noqa: E402
+    classificar_alvo, consultar, dados_doh, link_registrador, resumo_contatos, resumo_rdap_dominio, resumo_titular,
+    url_rdap_segura,
+)
 
+
+def _vcard(*campos):
+    return ["vcard", [["version", {}, "text", "4.0"], *campos]]
+
+
+# Registro.br: o titular vem no próprio registro, com CPF/CNPJ e contatos aninhados.
 RDAP_DOMINIO = {
     "ldhName": "EXEMPLO.COM.BR",
     "status": ["client transfer prohibited"],
@@ -19,24 +30,82 @@ RDAP_DOMINIO = {
         {"eventAction": "last changed", "eventDate": "2026-01-10T00:00:00Z"},
     ],
     "nameservers": [{"ldhName": "NS1.EXEMPLO.NET"}, {"ldhName": "ns2.exemplo.net"}],
-    "entities": [{"roles": ["registrar"], "vcardArray": ["vcard", [["fn", {}, "text", "Registro Exemplo Ltda"]]]}],
+    "links": [{"rel": "self", "href": "https://rdap.registro.br/domain/exemplo.com.br"}],
+    "entities": [
+        {"roles": ["registrar"], "vcardArray": ["vcard", [["fn", {}, "text", "Registro Exemplo Ltda"]]]},
+        {"roles": ["registrant"], "handle": "12345678000199", "legalRepresentative": "Fulana de Tal",
+         "publicIds": [{"type": "cnpj", "identifier": "12.345.678/0001-99"}],
+         "vcardArray": _vcard(["fn", {}, "text", "Empresa Exemplo Ltda"],
+                              ["adr", {}, "text", ["", "", "", "", "", "", "BR"]]),
+         "entities": [{"roles": ["administrative"], "handle": "FUL12",
+                       "vcardArray": _vcard(["fn", {}, "text", "Fulana de Tal"],
+                                            ["email", {}, "text", "fulana@exemplo.com.br"])}]},
+        {"roles": ["technical"], "vcardArray": _vcard(["fn", {}, "text", "Suporte"],
+                                                      ["email", {}, "text", "ti@exemplo.com.br"])},
+    ],
+}
+# .com: o registro (Verisign) só tem o registrador e o link "related" para o RDAP dele.
+RDAP_COM = {
+    "ldhName": "EXEMPLO.COM",
+    "links": [{"rel": "self", "href": "https://rdap.verisign.com/com/v1/domain/EXEMPLO.COM"},
+              {"rel": "related", "type": "application/rdap+json",
+               "href": "https://rdap.registrador.net/rdap/domain/EXEMPLO.COM"}],
+    "entities": [{"roles": ["registrar"], "vcardArray": _vcard(["fn", {}, "text", "Registrador Inc."]),
+                  "entities": [{"roles": ["abuse"], "vcardArray": _vcard(["email", {}, "text", "abuse@reg.net"])}]}],
+}
+RDAP_REGISTRADOR = {
+    "entities": [
+        {"roles": ["registrant"],
+         "vcardArray": _vcard(["fn", {}, "text", "Domain Administrator"],
+                              ["org", {}, "text", "Exemplo Company"],
+                              ["adr", {}, "text", ["", "", "620 8th Avenue", "New York", "NY", "10018", ""]],
+                              ["email", {}, "text", "hostmaster@exemplo.com"],
+                              ["tel", {}, "uri", "tel:+1.2125551234"],
+                              ["contact-uri", {}, "uri", "https://rdap.registrador.net/contato/exemplo.com"])},
+        {"roles": ["technical"], "vcardArray": _vcard(["fn", {}, "text", "Hostmaster"],
+                                                      ["email", {}, "text", "hostmaster@exemplo.com"])},
+        {"roles": ["registrar"], "vcardArray": _vcard(["fn", {}, "text", "Registrador Inc."]),
+         "entities": [{"roles": ["abuse"], "vcardArray": _vcard(["email", {}, "text", "abuse@reg.net"])}]},
+    ],
+}
+# Titular com privacidade (GDPR): só o estado e o formulário de contato são públicos.
+REGISTRANTE_OCULTO = {
+    "roles": ["registrant"], "remarks": [{"title": "REDACTED FOR PRIVACY"}],
+    "vcardArray": _vcard(["fn", {}, "text", "REDACTED REGISTRANT"], ["org", {}, "text", "REDACTED FOR PRIVACY"],
+                         ["adr", {}, "text", ["", "", ["DATA REDACTED", "DATA REDACTED"], "REDACTED FOR PRIVACY",
+                                              "CA", "REDACTED FOR PRIVACY", ""]],
+                         ["email", {}, "text", "REDACTED FOR PRIVACY"],
+                         ["contact-uri", {}, "uri", "https://contato.reg.net/exemplo.com"]),
 }
 RDAP_IP = {"name": "GOOGLE", "country": "US", "startAddress": "8.8.8.0", "endAddress": "8.8.8.255",
-           "entities": [{"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "Google LLC"]]]}]}
+           "links": [{"rel": "self", "href": "https://rdap.arin.net/registry/ip/8.8.8.8"}],
+           "entities": [{"roles": ["registrant"],
+                         "vcardArray": _vcard(["fn", {}, "text", "Google LLC"],
+                                              ["adr", {"label": "1600 Amphitheatre Parkway\nMountain View\nCA"},
+                                               "text", ["", "", "", "", "", "", ""]]),
+                         "entities": [{"roles": ["abuse"],
+                                       "vcardArray": _vcard(["fn", {}, "text", "Abuse"],
+                                                            ["email", {}, "text", "network-abuse@google.com"])}]}]}
 GEO_OK = {"status": "success", "country": "Brasil", "regionName": "São Paulo", "city": "São Paulo",
           "lat": -23.55, "lon": -46.63, "isp": "Provedor X", "org": "", "as": "AS1 Teste"}
 
 
-def _transporte(seq_dns: dict[tuple[str, str], list[dict]]):
+def _transporte(seq_dns: dict[tuple[str, str], list[dict]], registrador=None, pedidos: list | None = None):
     """Respostas fixas por (nome, tipo) do DNS; RDAP e geolocalização por host."""
     def handler(request: httpx.Request) -> httpx.Response:
         host, caminho = request.url.host, request.url.path
+        if pedidos is not None:
+            pedidos.append(str(request.url))
         if host == "rdap.org" and caminho.startswith("/domain/exemplo.com.br"):
             return httpx.Response(200, json=RDAP_DOMINIO)
+        if host == "rdap.org" and caminho.startswith("/domain/exemplo.com"):
+            return httpx.Response(200, json=RDAP_COM)
         if host == "rdap.org" and caminho.startswith("/ip/8.8.8.8"):
             return httpx.Response(200, json=RDAP_IP)
         if host == "rdap.org":
             return httpx.Response(404)
+        if host == "rdap.registrador.net":
+            return registrador if registrador is not None else httpx.Response(200, json=RDAP_REGISTRADOR)
         if host == "cloudflare-dns.com":
             chave = (request.url.params["name"], request.url.params["type"])
             return httpx.Response(200, json={"Answer": seq_dns.get(chave, [])})
@@ -74,6 +143,38 @@ class TesteParsers(unittest.TestCase):
         self.assertEqual(r["expira"], "2030-03-01T00:00:00Z")
         self.assertEqual(r["nameservers"], ["ns1.exemplo.net", "ns2.exemplo.net"])
 
+    def test_titular_oculto_por_privacidade(self):
+        t = resumo_titular(REGISTRANTE_OCULTO, "rdap.reg.net")
+        self.assertTrue(t["oculto"])
+        self.assertEqual((t["nome"], t["organizacao"], t["email"]), ("", "", ""))
+        self.assertEqual(t["endereco"], "CA", "só o que não foi ocultado")
+        self.assertEqual(t["contato"], "https://contato.reg.net/exemplo.com")
+
+    def test_titular_com_link_perigoso_e_vcard_quebrado(self):
+        e = {"roles": ["registrant"], "publicIds": [{"type": "IANA Registrar ID", "identifier": "292"}],
+             "vcardArray": _vcard(["fn", {}, "text", "Dono"], ["contact-uri", {}, "uri", "javascript:alert(1)"],
+                                  ["tel"], "lixo", ["email", "x", "text", "dono@x.com"])}
+        t = resumo_titular(e, "x")
+        self.assertEqual((t["nome"], t["contato"], t["documento"], t["email"]), ("Dono", "", "", "dono@x.com"))
+        self.assertEqual(resumo_titular({"vcardArray": "quebrado"}, "x")["nome"], "")
+
+    def test_contatos_sem_registrador_e_sem_repetir(self):
+        contatos = resumo_contatos(RDAP_REGISTRADOR | {"entities": RDAP_REGISTRADOR["entities"] * 2})
+        self.assertEqual(len(contatos), 1)
+        self.assertEqual(contatos[0]["papel"], "Técnico")
+
+    def test_url_do_registrador(self):
+        for boa in ("https://rdap.markmonitor.com/rdap/domain/X.COM", "https://rdap.godaddy.com:443/v1/domain/x"):
+            self.assertTrue(url_rdap_segura(boa), boa)
+        for ruim in ("http://rdap.x.com/domain/a", "https://10.0.0.1/domain/a", "https://[::1]/domain/a",
+                     "https://localhost/domain/a", "https://rdap.empresa.internal/domain/a",
+                     "https://user:senha@rdap.x.com/domain/a", "https://rdap.x.com:8443/domain/a",
+                     "file:///c:/windows", "javascript:alert(1)", "", "https://"):
+            self.assertFalse(url_rdap_segura(ruim), ruim)
+        self.assertEqual(link_registrador(RDAP_COM), "https://rdap.registrador.net/rdap/domain/EXEMPLO.COM")
+        perigoso = {"links": [{"rel": "related", "type": "application/rdap+json", "href": "https://169.254.169.254/"}]}
+        self.assertEqual(link_registrador(perigoso), "")
+
 
 class TesteConsulta(unittest.TestCase):
     def test_dominio_completo(self):
@@ -91,6 +192,52 @@ class TesteConsulta(unittest.TestCase):
         self.assertEqual((end["ip"], end["ptr"]), ("8.8.8.8", "dns.google"))
         self.assertEqual(end["geo"]["city"], "São Paulo")
         self.assertEqual(rel.avisos, [])
+        # Titular do .br vem do próprio registro, com CNPJ e responsável.
+        t = rel.titular
+        self.assertEqual((t["nome"], t["documento"], t["responsavel"], t["pais"]),
+                         ("Empresa Exemplo Ltda", "CNPJ 12.345.678/0001-99", "Fulana de Tal", "BR"))
+        self.assertEqual(t["fonte"], "rdap.registro.br")
+        self.assertFalse(t["oculto"])
+        self.assertEqual([c["papel"] for c in rel.contatos], ["Administrativo", "Técnico"])
+        self.assertEqual(rel.contatos[0]["email"], "fulana@exemplo.com.br")
+
+    def test_dominio_com_titular_no_registrador(self):
+        pedidos: list[str] = []
+        with mock.patch.object(whois, "_host_publico", return_value=True), _transporte({}, pedidos=pedidos) as cli:
+            rel = consultar("exemplo.com", cli)
+        t = rel.titular
+        self.assertEqual((t["nome"], t["organizacao"], t["email"], t["telefone"]),
+                         ("Domain Administrator", "Exemplo Company", "hostmaster@exemplo.com", "+1.2125551234"))
+        self.assertEqual(t["endereco"], "620 8th Avenue, New York, NY, 10018")
+        self.assertEqual(t["contato"], "https://rdap.registrador.net/contato/exemplo.com")
+        self.assertEqual(t["fonte"], "rdap.registrador.net")
+        self.assertEqual(rel.contatos, [{"papel": "Técnico", "nome": "Hostmaster", "email": "hostmaster@exemplo.com",
+                                         "telefone": ""}], "abuso do registrador fica de fora")
+        self.assertIn("https://rdap.registrador.net/rdap/domain/EXEMPLO.COM", pedidos)
+        self.assertFalse(any("titular" in a.lower() for a in rel.avisos))
+
+    def test_registrador_fora_do_ar_vira_aviso(self):
+        with mock.patch.object(whois, "_host_publico", return_value=True), \
+                _transporte({}, registrador=httpx.Response(503)) as cli:
+            rel = consultar("exemplo.com", cli)
+        self.assertIsNone(rel.titular)
+        self.assertTrue(any("rdap.registrador.net" in a and "HTTP 503" in a for a in rel.avisos), rel.avisos)
+
+    def test_registrador_em_ip_interno_nao_e_consultado(self):
+        pedidos: list[str] = []
+        with mock.patch.object(whois, "_host_publico", return_value=False), _transporte({}, pedidos=pedidos) as cli:
+            rel = consultar("exemplo.com", cli)
+        self.assertFalse(any("registrador.net" in p for p in pedidos))
+        self.assertTrue(any("interno" in a for a in rel.avisos), rel.avisos)
+
+    def test_registrador_redirect_nao_e_seguido(self):
+        redirect = httpx.Response(302, headers={"Location": "https://10.0.0.1/segredo"})
+        pedidos: list[str] = []
+        with mock.patch.object(whois, "_host_publico", return_value=True), \
+                _transporte({}, registrador=redirect, pedidos=pedidos) as cli:
+            rel = consultar("exemplo.com", cli)
+        self.assertFalse(any("10.0.0.1" in p for p in pedidos))
+        self.assertTrue(any("HTTP 302" in a for a in rel.avisos), rel.avisos)
 
     def test_dominio_sem_rdap_e_sem_registro(self):
         with _transporte({}) as cli:
@@ -107,6 +254,9 @@ class TesteConsulta(unittest.TestCase):
         self.assertEqual(rel.ip["faixa"], "8.8.8.0 – 8.8.8.255")
         self.assertEqual(rel.enderecos[0]["geo"]["lat"], -23.55)
         self.assertEqual(rel.enderecos[0]["ptr"], "")
+        self.assertEqual(rel.titular["endereco"], "1600 Amphitheatre Parkway, Mountain View, CA")
+        self.assertEqual(rel.titular["fonte"], "rdap.arin.net")
+        self.assertEqual(rel.contatos[0]["email"], "network-abuse@google.com")
 
     def test_ip_interno_nao_consulta(self):
         with _transporte({}) as cli:
