@@ -47,6 +47,8 @@ RDAP_DOMINIO = {
 # .com: o registro (Verisign) só tem o registrador e o link "related" para o RDAP dele.
 RDAP_COM = {
     "ldhName": "EXEMPLO.COM",
+    "events": [{"eventAction": "registration", "eventDate": "2023-04-04T20:03:42Z"},
+               {"eventAction": "expiration", "eventDate": "2027-04-04T20:03:42Z"}],
     "links": [{"rel": "self", "href": "https://rdap.verisign.com/com/v1/domain/EXEMPLO.COM"},
               {"rel": "related", "type": "application/rdap+json",
                "href": "https://rdap.registrador.net/rdap/domain/EXEMPLO.COM"}],
@@ -102,6 +104,9 @@ def _transporte(seq_dns: dict[tuple[str, str], list[dict]], registrador=None, pe
             return httpx.Response(200, json=RDAP_COM)
         if host == "rdap.org" and caminho.startswith("/ip/8.8.8.8"):
             return httpx.Response(200, json=RDAP_IP)
+        if host == "rdap.org" and caminho == "/domain/com.br":
+            # Sufixo público: o Registro.br responde 200, mas sem data de registro.
+            return httpx.Response(200, json={"ldhName": "com.br", "events": []})
         if host == "rdap.org":
             return httpx.Response(404)
         if host == "rdap.registrador.net":
@@ -150,6 +155,24 @@ class TesteParsers(unittest.TestCase):
         self.assertEqual(t["endereco"], "CA", "só o que não foi ocultado")
         self.assertEqual(t["contato"], "https://contato.reg.net/exemplo.com")
 
+    def test_servico_de_privacidade_no_lugar_do_dono(self):
+        # GoDaddy: "Domains By Proxy" aparece, mas não é o dono; país vem do parâmetro cc.
+        e = {"roles": ["registrant"],
+             "vcardArray": _vcard(["fn", {}, "text", "Registration Private"],
+                                  ["org", {"type": "work"}, "text", "Domains By Proxy, LLC"],
+                                  ["adr", {"cc": "US"}, "text", ["", "", "100 S. Mill Ave", "Tempe", "Arizona",
+                                                                 "85281", ""]],
+                                  ["contact-uri", {}, "uri", "https://www.godaddy.com/whois/results.aspx?x=1"])}
+        t = resumo_titular(e, "rdap.godaddy.com")
+        self.assertTrue(t["oculto"])
+        self.assertEqual((t["organizacao"], t["pais"]), ("Domains By Proxy, LLC", "US"))
+        self.assertFalse(resumo_titular(RDAP_REGISTRADOR["entities"][0], "x")["oculto"])
+
+    def test_niveis_do_dominio(self):
+        self.assertEqual(whois.niveis_dominio("exemplo.com"), ["exemplo.com"])
+        self.assertEqual(whois.niveis_dominio("www.exemplo.com.br"), ["www.exemplo.com.br", "exemplo.com.br", "com.br"])
+        self.assertEqual(len(whois.niveis_dominio("a.b.c.d.e.exemplo.com")), whois.MAX_NIVEIS)
+
     def test_titular_com_link_perigoso_e_vcard_quebrado(self):
         e = {"roles": ["registrant"], "publicIds": [{"type": "IANA Registrar ID", "identifier": "292"}],
              "vcardArray": _vcard(["fn", {}, "text", "Dono"], ["contact-uri", {}, "uri", "javascript:alert(1)"],
@@ -177,6 +200,47 @@ class TesteParsers(unittest.TestCase):
 
 
 class TesteConsulta(unittest.TestCase):
+    def setUp(self):
+        whois.limpar_bootstrap()  # sem tabela da IANA no transporte falso: vai pelo rdap.org
+
+    def tearDown(self):
+        whois.limpar_bootstrap()
+
+    def test_tabela_da_iana_vai_direto_ao_registro(self):
+        bootstrap = {"services": [[["com", "net"], ["http://inseguro.example/", "https://rdap.verisign.com/com/v1/"]],
+                                  [["br"], ["https://rdap.registro.br/"]], "lixo", [["x"], []]]}
+        self.assertEqual(whois.mapa_bootstrap(bootstrap), {"com": "https://rdap.verisign.com/com/v1/",
+                                                           "net": "https://rdap.verisign.com/com/v1/",
+                                                           "br": "https://rdap.registro.br/"})
+        pedidos: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            pedidos.append(str(request.url))
+            if request.url.host == "data.iana.org":
+                return httpx.Response(200, json=bootstrap)
+            if str(request.url) == "https://rdap.verisign.com/com/v1/domain/exemplo.com":
+                return httpx.Response(200, json=RDAP_COM)
+            if request.url.host == "rdap.verisign.com":
+                return httpx.Response(404)
+            return httpx.Response(200, json={})
+        with mock.patch.object(whois, "_host_publico", return_value=False), \
+                httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            rel = consultar("www.exemplo.com", cli)
+            consultar("www.exemplo.com", cli)
+        self.assertEqual(rel.dominio["registrado"], "exemplo.com")
+        self.assertEqual(rel.dominio["expira"], "2027-04-04T20:03:42Z")
+        self.assertFalse(any("rdap.org" in p for p in pedidos), "não passa pelo rdap.org")
+        self.assertEqual(sum("data.iana.org" in p for p in pedidos), 1, "tabela fica guardada")
+        self.assertIn("https://rdap.verisign.com/com/v1/domain/www.exemplo.com", pedidos)
+
+    def test_registro_br_responde_pelo_www(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "rdap.org" and request.url.path.startswith("/domain/"):
+                return httpx.Response(200, json=RDAP_DOMINIO)  # ldhName EXEMPLO.COM.BR
+            return httpx.Response(200, json={})
+        with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            rel = consultar("www.exemplo.com.br", cli)
+        self.assertEqual(rel.dominio["registrado"], "exemplo.com.br")
     def test_dominio_completo(self):
         dns = {("exemplo.com.br", "A"): [{"type": 1, "data": "8.8.8.8"}],
                ("exemplo.com.br", "MX"): [{"type": 15, "data": "10 mx.exemplo.com.br."}],
@@ -240,11 +304,56 @@ class TesteConsulta(unittest.TestCase):
         self.assertTrue(any("HTTP 302" in a for a in rel.avisos), rel.avisos)
 
     def test_dominio_sem_rdap_e_sem_registro(self):
-        with _transporte({}) as cli:
+        pedidos: list[str] = []
+        with _transporte({}, pedidos=pedidos) as cli:
             rel = consultar("nao-existe.com.br", cli)
-        self.assertIsNone(rel.dominio)
-        self.assertTrue(any("RDAP" in a for a in rel.avisos))
+        self.assertIsNone(rel.dominio, "com.br é sufixo público, não o registro do domínio")
+        self.assertIsNone(rel.titular)
+        self.assertTrue(any("não encontrado no registro (RDAP 404)" in a for a in rel.avisos), rel.avisos)
         self.assertTrue(any("Nenhum endereço" in a for a in rel.avisos))
+        self.assertIn("https://rdap.org/domain/com.br", pedidos)
+
+    def test_subdominio_sobe_ate_o_dominio_registrado(self):
+        dns = {("www.exemplo.com", "A"): [{"type": 1, "data": "8.8.8.8"}]}
+        pedidos: list[str] = []
+        with mock.patch.object(whois, "_host_publico", return_value=True), \
+                _transporte(dns, pedidos=pedidos) as cli:
+            rel = consultar("https://www.exemplo.com/loja", cli)
+        self.assertEqual(rel.alvo, "www.exemplo.com")
+        self.assertEqual(rel.dominio["registrado"], "exemplo.com")
+        self.assertEqual(rel.dominio["expira"], "2027-04-04T20:03:42Z")
+        self.assertEqual(rel.titular["organizacao"], "Exemplo Company")
+        self.assertEqual(rel.enderecos[0]["ip"], "8.8.8.8", "DNS continua no nome digitado")
+        rdap = [p for p in pedidos if "rdap.org/domain/" in p]
+        self.assertEqual(rdap, ["https://rdap.org/domain/www.exemplo.com", "https://rdap.org/domain/exemplo.com"])
+        self.assertFalse(any("WHOIS" in a for a in rel.avisos), rel.avisos)
+
+    def test_nova_tentativa_em_falha_passageira(self):
+        chamadas = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "rdap.org":
+                chamadas.append(request.url.path)
+                if len(chamadas) == 1:
+                    raise httpx.ReadTimeout("lento", request=request)
+                return httpx.Response(200, json=RDAP_DOMINIO)
+            return httpx.Response(200, json={})
+        with mock.patch.object(whois, "PAUSA_NOVA_TENTATIVA", 0), \
+                httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            rel = consultar("exemplo.com.br", cli)
+        self.assertEqual(chamadas, ["/domain/exemplo.com.br"] * 2)
+        self.assertEqual(rel.dominio["registrador"], "Registro Exemplo Ltda")
+        chamadas.clear()
+
+        def sempre_429(request: httpx.Request) -> httpx.Response:
+            chamadas.append(request.url.path)
+            return httpx.Response(429 if request.url.host == "rdap.org" else 200, json={})
+        with mock.patch.object(whois, "PAUSA_NOVA_TENTATIVA", 0), \
+                httpx.Client(transport=httpx.MockTransport(sempre_429)) as cli:
+            rel = consultar("www.exemplo.com.br", cli)
+        self.assertEqual(chamadas.count("/domain/www.exemplo.com.br"), 2, "tenta de novo uma vez só")
+        self.assertNotIn("/domain/exemplo.com.br", chamadas, "429 não é 404: não sobe de nível")
+        self.assertTrue(any("RDAP indisponível: HTTP 429" in a for a in rel.avisos), rel.avisos)
 
     def test_ip(self):
         with _transporte({}) as cli:

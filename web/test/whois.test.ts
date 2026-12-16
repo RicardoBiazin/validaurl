@@ -1,9 +1,11 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  classificarAlvo, consultarWhois, dadosDoh, jsonSeguro, linkRegistrador, nomeReverso, resumoContatos, resumoTitular,
-  trocarBuscaRegistrador, urlRdapSegura,
+  ajustes, buscarRdapDominio, classificarAlvo, consultarWhois, dadosDoh, jsonSeguro, limparBootstrap, linkRegistrador,
+  mapaBootstrap, MAX_NIVEIS, niveisDominio, nomeReverso, resumoContatos, resumoTitular, trocarBuscaRegistrador,
+  urlRdapSegura,
 } from "../servidor/whois.ts";
+import { textoOculto } from "../src/comum/titular.ts";
 
 const vcard = (...campos: unknown[]) => ["vcard", [["version", {}, "text", "4.0"], ...campos]];
 
@@ -32,6 +34,8 @@ const RDAP_DOMINIO = {
 const LINK_REGISTRADOR = "https://rdap.registrador.net/rdap/domain/EXEMPLO.COM";
 const RDAP_COM = {
   ldhName: "EXEMPLO.COM",
+  events: [{ eventAction: "registration", eventDate: "2023-04-04T20:03:42Z" },
+    { eventAction: "expiration", eventDate: "2027-04-04T20:03:42Z" }],
   links: [{ rel: "self", href: "https://rdap.verisign.com/com/v1/domain/EXEMPLO.COM" },
     { rel: "related", type: "application/rdap+json", href: LINK_REGISTRADOR }],
   entities: [{ roles: ["registrar"], vcardArray: vcard(["fn", {}, "text", "Registrador Inc."]),
@@ -70,6 +74,8 @@ before(() => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     if (url.host === "rdap.org" && url.pathname === "/domain/exemplo.com.br") return Response.json(RDAP_DOMINIO);
     if (url.host === "rdap.org" && url.pathname === "/domain/exemplo.com") return Response.json(RDAP_COM);
+    // Sufixo público: o Registro.br responde 200, mas sem data de registro.
+    if (url.host === "rdap.org" && url.pathname === "/domain/com.br") return Response.json({ ldhName: "com.br", events: [] });
     if (url.host === "rdap.org" && url.pathname === "/ip/8.8.8.8") return Response.json(RDAP_IP);
     if (url.host === "rdap.org") return new Response("não achei", { status: 404 });
     if (url.host === "cloudflare-dns.com") {
@@ -182,6 +188,105 @@ test("link do registrador só se for https com nome de domínio público", async
   }
   assert.equal(linkRegistrador(RDAP_COM), LINK_REGISTRADOR);
   assert.equal(linkRegistrador({ links: [{ rel: "related", type: "application/rdap+json", href: "https://169.254.169.254/" }] }), "");
+});
+
+/** Troca o fetch só dentro de `f` (o do before() volta depois). */
+async function comFetch(falso: (url: URL) => Response | Promise<Response>, f: () => Promise<void>) {
+  const anterior = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) =>
+    falso(new URL(String(input instanceof Request ? input.url : input)))) as typeof fetch;
+  limparBootstrap();
+  try {
+    await f();
+  } finally {
+    globalThis.fetch = anterior;
+    limparBootstrap();
+  }
+}
+
+test("subdomínio sobe até o domínio registrado; sufixo público não conta", async () => {
+  assert.deepEqual(niveisDominio("exemplo.com"), ["exemplo.com"]);
+  assert.deepEqual(niveisDominio("www.exemplo.com.br"), ["www.exemplo.com.br", "exemplo.com.br", "com.br"]);
+  assert.equal(niveisDominio("a.b.c.d.e.exemplo.com").length, MAX_NIVEIS);
+  limparBootstrap();
+  trocarBuscaRegistrador(async () => ({ dados: RDAP_REGISTRADOR, erro: "" }));
+  try {
+    dns["www.exemplo.com|A"] = [{ type: 1, data: "8.8.8.8" }];
+    const rel = await consultarWhois("https://www.exemplo.com/loja");
+    assert.equal(rel.alvo, "www.exemplo.com");
+    assert.equal(rel.dominio?.registrado, "exemplo.com");
+    assert.equal(rel.dominio?.expira, "2027-04-04T20:03:42Z");
+    assert.equal(rel.titular?.organizacao, "Exemplo Company");
+    assert.equal(rel.enderecos[0].ip, "8.8.8.8", "DNS continua no nome digitado");
+    assert.ok(!rel.avisos.some((a) => a.startsWith("WHOIS")), rel.avisos.join());
+    delete dns["www.exemplo.com|A"];
+  } finally {
+    trocarBuscaRegistrador(null);
+  }
+  const sem = await consultarWhois("nao-existe.com.br");
+  assert.equal(sem.dominio, null, "com.br é sufixo público, não o registro do domínio");
+  assert.ok(sem.avisos.some((a) => a.includes("não encontrado no registro (RDAP 404)")), sem.avisos.join());
+});
+
+test("tabela da IANA vai direto ao registro e fica guardada", async () => {
+  const bootstrap = { services: [[["com", "net"], ["http://inseguro.example/", "https://rdap.verisign.com/com/v1/"]],
+    [["br"], ["https://rdap.registro.br/"]], "lixo", [["x"], []]] };
+  assert.deepEqual(mapaBootstrap(bootstrap), { com: "https://rdap.verisign.com/com/v1/",
+    net: "https://rdap.verisign.com/com/v1/", br: "https://rdap.registro.br/" });
+  const pedidos: string[] = [];
+  await comFetch((url) => {
+    pedidos.push(url.toString());
+    if (url.host === "data.iana.org") return Response.json(bootstrap);
+    if (url.toString() === "https://rdap.verisign.com/com/v1/domain/exemplo.com") return Response.json(RDAP_COM);
+    return new Response("", { status: 404 });
+  }, async () => {
+    const r = await buscarRdapDominio("www.exemplo.com");
+    await buscarRdapDominio("www.exemplo.com");
+    assert.equal(r.registrado, "exemplo.com");
+    assert.equal(r.dados?.ldhName, "EXEMPLO.COM");
+  });
+  assert.ok(!pedidos.some((p) => p.includes("rdap.org")), "não passa pelo rdap.org");
+  assert.equal(pedidos.filter((p) => p.includes("data.iana.org")).length, 1, "tabela fica guardada");
+  assert.ok(pedidos.includes("https://rdap.verisign.com/com/v1/domain/www.exemplo.com"));
+});
+
+test("nova tentativa em falha passageira; 429 não sobe de nível", async () => {
+  ajustes.pausaNovaTentativa = 0;
+  try {
+    let chamadas: string[] = [];
+    await comFetch((url) => {
+      if (url.host !== "rdap.org") return new Response("", { status: 404 });
+      chamadas.push(url.pathname);
+      return chamadas.length === 1 ? new Response("", { status: 503 }) : Response.json(RDAP_DOMINIO);
+    }, async () => {
+      const r = await buscarRdapDominio("www.exemplo.com.br");
+      assert.equal(r.registrado, "exemplo.com.br", "Registro.br responde pelo www: vale o ldhName");
+    });
+    assert.deepEqual(chamadas, ["/domain/www.exemplo.com.br", "/domain/www.exemplo.com.br"]);
+    chamadas = [];
+    await comFetch((url) => {
+      if (url.host === "rdap.org") chamadas.push(url.pathname);
+      return new Response("", { status: url.host === "rdap.org" ? 429 : 404 });
+    }, async () => {
+      const r = await buscarRdapDominio("www.exemplo.com.br");
+      assert.equal(r.erro, "HTTP 429");
+    });
+    assert.deepEqual(chamadas, ["/domain/www.exemplo.com.br", "/domain/www.exemplo.com.br"]);
+  } finally {
+    ajustes.pausaNovaTentativa = 800;
+  }
+});
+
+test("serviço de privacidade no lugar do dono e país pelo cc", () => {
+  const t = resumoTitular({ roles: ["registrant"], vcardArray: vcard(["fn", {}, "text", "Registration Private"],
+    ["org", { type: "work" }, "text", "Domains By Proxy, LLC"],
+    ["adr", { cc: "US" }, "text", ["", "", "100 S. Mill Ave", "Tempe", "Arizona", "85281", ""]],
+    ["contact-uri", {}, "uri", "https://www.godaddy.com/whois/results.aspx?x=1"]) }, "rdap.godaddy.com");
+  assert.equal(t.oculto, true);
+  assert.deepEqual([t.organizacao, t.pais], ["Domains By Proxy, LLC", "US"]);
+  assert.equal(resumoTitular(RDAP_REGISTRADOR.entities[0], "x").oculto, false);
+  assert.equal(textoOculto(true, true), "Dados do titular ocultos por privacidade (LGPD/GDPR). O que aparece acima " +
+    "pode ser do serviço de privacidade, não do dono. Para falar com o dono, use o formulário de contato.");
 });
 
 test("consulta de IP e domínio sem registro", async () => {

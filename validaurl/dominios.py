@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .whois import CABECALHO_RDAP, URL_RDAP_DOMINIO, _buscar, classificar_alvo, resumo_rdap_dominio
+from .whois import buscar_rdap_dominio, classificar_alvo, resumo_rdap_dominio, texto_erro_rdap
 
 LIMITE_CRITICO = 15  # dias
 LIMITE_ATENCAO = 60  # dias
@@ -78,10 +78,11 @@ def verificar(dominio: str, cliente: httpx.Client, agora: datetime | None = None
         raise ValueError("Informe um domínio (ex.: exemplo.com.br), não um IP.")
     agora = agora or datetime.now(timezone.utc)
     verificado = agora.isoformat(timespec="seconds")
-    j, erro = _buscar(cliente, URL_RDAP_DOMINIO.format(alvo), headers=CABECALHO_RDAP)
+    # www.exemplo.com sobe até exemplo.com, que é o que vence.
+    j, erro, _ = buscar_rdap_dominio(cliente, alvo)
     if not j:
         return {"dominio": alvo, "expira": None, "registrador": "", "status": [],
-                "erro": f"RDAP indisponível: {erro}", "verificado": verificado}
+                "erro": texto_erro_rdap(erro), "verificado": verificado}
     r = resumo_rdap_dominio(j)
     return {"dominio": alvo, "expira": r["expira"], "registrador": r["registrador"], "status": r["status"],
             "erro": "", "verificado": verificado}

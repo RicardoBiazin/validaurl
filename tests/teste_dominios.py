@@ -4,11 +4,13 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx  # noqa: E402
 
+from validaurl import whois  # noqa: E402
 from validaurl.dominios import (  # noqa: E402
     atualizar_avisos, dias_ate, situacao, sugestoes_registro, texto_aviso, verificar,
 )
@@ -91,6 +93,12 @@ RDAP = {"ldhName": "EXEMPLO.COM.BR", "status": ["active"],
 
 
 class TesteVerificar(unittest.TestCase):
+    def setUp(self):
+        whois.limpar_bootstrap()
+
+    def tearDown(self):
+        whois.limpar_bootstrap()
+
     def test_consulta_rdap(self):
         with _cliente(200, RDAP) as cli:
             r = verificar("Exemplo.com.br", cli, AGORA)
@@ -103,7 +111,26 @@ class TesteVerificar(unittest.TestCase):
         with _cliente(404, None) as cli:
             r = verificar("nao-existe.com.br", cli, AGORA)
         self.assertIsNone(r["expira"])
-        self.assertIn("RDAP indisponível", r["erro"])
+        self.assertIn("não encontrado no registro (RDAP 404)", r["erro"])
+        with mock.patch.object(whois, "PAUSA_NOVA_TENTATIVA", 0), _cliente(503, None) as cli:
+            r = verificar("exemplo.com.br", cli, AGORA)
+        self.assertEqual(r["erro"], "RDAP indisponível: HTTP 503")
+
+    def test_subdominio_usa_o_vencimento_do_dominio(self):
+        pedidos = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            pedidos.append(request.url.path)
+            if request.url.path == "/domain/exemplo.com.br":
+                return httpx.Response(200, json=RDAP)
+            return httpx.Response(404)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+            r = verificar("www.exemplo.com.br", cli, AGORA)
+        self.assertEqual(r["dominio"], "www.exemplo.com.br", "a lista continua com o nome digitado")
+        self.assertEqual(r["registrador"], "Registro X")
+        self.assertIsNotNone(r["expira"])
+        self.assertEqual([p for p in pedidos if p.startswith("/domain/")],
+                         ["/domain/www.exemplo.com.br", "/domain/exemplo.com.br"])
 
     def test_ip_nao_e_dominio(self):
         with _cliente(200, RDAP) as cli:

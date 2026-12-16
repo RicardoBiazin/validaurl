@@ -5,6 +5,7 @@
  */
 
 import type { Endereco, Relatorio } from "../servidor/whois.ts";
+import { textoOculto } from "./comum/titular.ts";
 import { api } from "./motor.ts";
 
 const LEAFLET = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4";
@@ -52,8 +53,7 @@ function renderizarTitular(rel: Relatorio, alvo: HTMLElement) {
     const visiveis = campos.filter(([, v]) => v);
     for (const [r, v] of visiveis) ul.append(item(r, v));
     if (t.oculto) {
-      ul.append(el("li", "Dados do titular ocultos por privacidade (LGPD/GDPR)" +
-        (visiveis.length ? ": só o que aparece acima é público." : "."), "discreto"));
+      ul.append(el("li", textoOculto(visiveis.length > 0, !!t.contato), "discreto"));
     } else if (!visiveis.length) {
       ul.append(el("li", "Sem dados públicos do titular.", "discreto"));
     }
@@ -81,6 +81,9 @@ export function renderizar(rel: Relatorio, alvo: HTMLElement) {
   if (rel.dominio) {
     const d = rel.dominio;
     const ul = el("ul");
+    if (d.registrado && d.registrado !== rel.alvo) {
+      ul.append(item("Domínio registrado", `${d.registrado} (${rel.alvo} é um subdomínio dele)`));
+    }
     ul.append(item("Registrador", d.registrador), item("Criado em", data(d.criado)), item("Expira em", data(d.expira)),
       item("Última alteração", data(d.atualizado)), item("Status", d.status.join("; ")),
       item("Servidores DNS", d.nameservers.join(", ")));

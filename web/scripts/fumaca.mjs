@@ -138,10 +138,13 @@ try {
   ok(await aguardar("document.querySelector('#whois-resultado h3')?.textContent === '8.8.8.8'", 40000), "WHOIS de 8.8.8.8 renderizado");
   ok(await aguardar("!document.getElementById('mapa').hidden && document.getElementById('mapa').classList.contains('leaflet-container')", 30000), "mapa com a localização do IP");
   ok(await aguardar("document.querySelectorAll('#mapa img.leaflet-tile-loaded').length > 0", 20000), "tiles do OpenStreetMap carregados (sem 403)");
-  // Titular de um .com: a Function segue o link "related" até o RDAP do registrador (MarkMonitor).
-  await avaliar("(() => { document.getElementById('ed-whois').value = 'nytimes.com'; document.getElementById('bt-whois').click(); })()");
-  ok(await aguardar("document.querySelector('#whois-resultado h3')?.textContent === 'nytimes.com' && [...document.querySelectorAll('#whois-resultado h4')].some(h => h.textContent.startsWith('Titular'))", 40000),
-    "titular de nytimes.com veio do RDAP do registrador");
+  // Titular de um .com digitado com www: sobe até nytimes.com e segue o link "related" até o RDAP do registrador.
+  await avaliar("(() => { document.getElementById('ed-whois').value = 'www.nytimes.com'; document.getElementById('bt-whois').click(); })()");
+  ok(await aguardar("document.querySelector('#whois-resultado h3')?.textContent === 'www.nytimes.com' && [...document.querySelectorAll('#whois-resultado h4')].some(h => h.textContent.startsWith('Titular'))", 40000),
+    "titular de www.nytimes.com veio do RDAP do registrador");
+  const linhasWhois = await avaliar("[...document.querySelectorAll('#whois-resultado li')].map(li => li.textContent)");
+  ok(linhasWhois.some((t) => t.startsWith("Domínio registrado: nytimes.com")), "www subiu até o domínio registrado");
+  ok(linhasWhois.some((t) => /^Expira em: \d{2}\/\d{2}\/\d{4}$/.test(t)), "vencimento do domínio registrado na tela");
   const fonteTitular = await avaliar("[...document.querySelectorAll('#whois-resultado li')].map(li => li.textContent).find(t => t.startsWith('Fonte: ')) ?? ''");
   ok(/markmonitor/i.test(fonteTitular), `fonte do titular é o registrador (${fonteTitular || 'vazio'})`);
   // Domínios: adiciona um domínio real e confere o cartão com o vencimento vindo do RDAP.

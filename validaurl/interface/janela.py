@@ -26,7 +26,7 @@ from ..entradas import urls_do_arquivo, urls_do_texto
 from ..exportar import exportar
 from ..rastreador import OpcoesRastreio
 from ..verificador import Opcoes, url_valida
-from ..whois import classificar_alvo, consultar
+from ..whois import classificar_alvo, consultar, texto_oculto
 from .modelo import (
     COL_CATEGORIA, COL_ERRO, COL_FINAL, COL_ORIGEM, COL_REDIRECTS, COL_STATUS, COL_TEMPO, COL_TIPO, COL_URL,
     FILTRO_PROBLEMAS, FILTRO_TIPO_TODOS, FILTRO_TODAS,
@@ -63,6 +63,9 @@ def _html_whois(rel) -> str:
     if rel.dominio:
         d = rel.dominio
         partes.append("<b>Registro (WHOIS/RDAP)</b><ul>")
+        registrado = d.get("registrado") or ""
+        if registrado and registrado != rel.alvo:
+            partes.append(f"<li>Domínio registrado: {e(registrado)} ({e(rel.alvo)} é um subdomínio dele)</li>")
         for rotulo, valor in (("Registrador", d["registrador"]), ("Criado em", d["criado"]),
                               ("Expira em", d["expira"]), ("Última alteração", d["atualizado"]),
                               ("Status", "; ".join(d["status"]))):
@@ -111,8 +114,7 @@ def _html_titular(rel) -> str:
         visiveis = [(r, v) for r, v in campos if v]
         partes += [f"<li>{r}: {e(v)}</li>" for r, v in visiveis]
         if t["oculto"]:
-            partes.append("<li><i>Dados do titular ocultos por privacidade (LGPD/GDPR)"
-                          + (": só o que aparece acima é público." if visiveis else ".") + "</i></li>")
+            partes.append(f"<li><i>{e(texto_oculto(bool(visiveis), bool(t['contato'])))}</i></li>")
         elif not visiveis:
             partes.append("<li>Sem dados públicos do titular.</li>")
         if t["contato"].lower().startswith(("https://", "http://")):

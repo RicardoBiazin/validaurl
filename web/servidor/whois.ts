@@ -1,7 +1,8 @@
 /*
  * WHOIS (RDAP), DNS e geolocalização de um domínio ou IP, no servidor.
- * Mesma lógica de validaurl/whois.py. Só fala com três serviços públicos e
- * fixos: rdap.org (RDAP), Cloudflare DNS-over-HTTPS e ip-api.com (geolocalização).
+ * Mesma lógica de validaurl/whois.py. Fala com serviços públicos e fixos:
+ * tabela RDAP da IANA (data.iana.org) e o servidor RDAP do TLD que ela indica,
+ * rdap.org (reserva e IPs), Cloudflare DNS-over-HTTPS e ip-api.com (geolocalização).
  * O endereço consultado é validado antes de virar URL; nada vem do usuário
  * como URL completa.
  *
@@ -34,6 +35,27 @@ const ACEITA_RDAP = "application/rdap+json, application/json";
 // "WITHHELD FOR PRIVACY LLC", "redacted@nominet.uk"... O e-mail de encaminhamento
 // (xyz@withheldforprivacy.com) não casa e continua visível: ele chega ao titular.
 const RE_OCULTO = /\b(?:redacted|withheld|not disclosed|non-public|data protected)\b/i;
+// Serviço de privacidade no lugar do dono (GoDaddy "Domains By Proxy", Name.com...): o valor
+// continua visível, mas o relatório avisa que não é o dono de verdade.
+const RE_PROXY = new RegExp("domains by proxy|registration private|privacy (?:service|protect)|domain protection services" +
+  "|contact privacy|whois ?guard|perfect privacy|identity protect|private by design|privacy ?guardian|whois ?privacy" +
+  "|domain privacy", "i");
+// Só conta como domínio registrado o RDAP com data de registro ou de vencimento: sufixo
+// público (com.br, co.uk) também responde 200, mas sem essas datas.
+const EVENTOS_REGISTRO = ["registration", "expiration"];
+export const MAX_NIVEIS = 4; // www.loja.exemplo.com.br -> no máximo 4 consultas subindo nível
+// Tabela oficial da IANA: qual servidor RDAP atende cada TLD. Com ela a consulta vai direto
+// ao registro (Verisign, Registro.br...), sem passar pelo rdap.org, que só aceita ~5 consultas
+// a cada 10 s por IP (429). Sem a tabela, ou sem o TLD nela, o rdap.org continua de reserva.
+const URL_BOOTSTRAP = "https://data.iana.org/rdap/dns.json";
+const VALIDADE_BOOTSTRAP = 24 * 3600 * 1000;
+const VALIDADE_FALHA_BOOTSTRAP = 300 * 1000;
+const TEMPO_BOOTSTRAP = 2500;
+// Prazo de toda a parte RDAP de um domínio (registro, níveis, nova tentativa e registrador),
+// para a Function caber no limite com PTR e geolocalização depois.
+const PRAZO_RDAP = 7000;
+/** Ajustável SÓ pelos testes. */
+export const ajustes = { pausaNovaTentativa: 800 };
 const RE_HOST_INTERNO = /\.(?:local|localhost|internal|intranet|lan|home|corp|arpa)$/;
 const PAPEIS_CONTATO: Record<string, string> = {
   administrative: "administrativo", technical: "técnico", billing: "cobrança", abuse: "abuso",
@@ -90,6 +112,8 @@ export interface Relatorio {
     atualizado: string | null;
     status: string[];
     nameservers: string[];
+    /** Domínio que tem o registro (exemplo.com quando o alvo é www.exemplo.com). */
+    registrado?: string;
   } | null;
   ip: { nome: string; pais: string; faixa: string; organizacao: string } | null;
   dns: Record<string, string[]>;
@@ -236,7 +260,7 @@ function telefone(e: Json): string {
 function endereco(e: Json): [string, string] {
   for (const [params, valor] of campos(e, "adr")) {
     const partes: unknown[] = Array.isArray(valor) ? valor : [];
-    const pais = partes.length > 6 ? visivel(partes[6]) : "";
+    const pais = (partes.length > 6 ? visivel(partes[6]) : "") || visivel(params.cc);
     let end = partes.slice(0, 6).map(visivel).filter(Boolean).join(", ");
     if (!end) end = String(params.label ?? "").split(/\r?\n/).map(visivel).filter(Boolean).join(", ");
     if (end || pais) return [end, pais];
@@ -269,7 +293,10 @@ function oculto(e: Json): boolean {
   for (const r of Array.isArray(e?.remarks) ? e.remarks : []) {
     if (r && typeof r === "object" && RE_OCULTO.test(String(r.title ?? ""))) return true;
   }
-  return ["fn", "org", "adr", "tel", "email"].some((n) => campos(e, n).some(([, v]) => RE_OCULTO.test(JSON.stringify(v))));
+  return ["fn", "org", "adr", "tel", "email"].some((n) => campos(e, n).some(([, v]) => {
+    const texto = JSON.stringify(v);
+    return RE_OCULTO.test(texto) || ((n === "fn" || n === "org") && RE_PROXY.test(texto));
+  }));
 }
 
 /** Dados públicos do titular (entidade "registrant") do RDAP. */
@@ -420,12 +447,125 @@ export function jsonSeguro(url: string, tempoMs: number): Promise<Busca> {
   });
 }
 
-const buscaPadrao = (url: string) => jsonSeguro(url, TEMPO_REGISTRADOR);
-let buscaRegistrador: (url: string) => Promise<Busca> = buscaPadrao;
+type BuscaRegistrador = (url: string, tempoMs: number) => Promise<Busca>;
+const buscaPadrao: BuscaRegistrador = (url, tempoMs) => jsonSeguro(url, tempoMs);
+let buscaRegistrador: BuscaRegistrador = buscaPadrao;
 
 /** SÓ para os testes: troca a busca no registrador (que usa https.request, não fetch). null volta ao normal. */
-export function trocarBuscaRegistrador(f: ((url: string) => Promise<Busca>) | null): void {
+export function trocarBuscaRegistrador(f: BuscaRegistrador | null): void {
   buscaRegistrador = f ?? buscaPadrao;
+}
+
+/** Tempo para a próxima requisição: no máximo `maximo`, sem passar do prazo. */
+function tempoAte(prazo: number, maximo: number): number {
+  return Math.min(maximo, prazo - Date.now());
+}
+
+/** Falha que costuma passar ao tentar de novo: rede/tempo, 429 (limite do rdap.org) e 5xx. */
+function passageiro(erro: string): boolean {
+  return erro.startsWith("HTTP ") ? erro === "HTTP 429" || erro.startsWith("HTTP 5") : true;
+}
+
+/** GET do RDAP com uma nova tentativa em falha passageira, se ainda houver tempo. */
+async function buscarRdap(url: string, prazo: number): Promise<Busca> {
+  const uma = async (): Promise<Busca> => {
+    const tempo = tempoAte(prazo, TEMPO_RDAP);
+    return tempo > 0 ? buscarJson(url, { Accept: ACEITA_RDAP }, tempo) : { dados: null, erro: "Tempo esgotado" };
+  };
+  let r = await uma();
+  if (!r.dados && passageiro(r.erro) && prazo - Date.now() > ajustes.pausaNovaTentativa + 1500) {
+    await new Promise((ok) => setTimeout(ok, ajustes.pausaNovaTentativa));
+    r = await uma();
+  }
+  return r;
+}
+
+let bootstrap: Record<string, string> | null = null;
+let bootstrapValeAte = 0;
+let carregandoBootstrap: Promise<void> | null = null;
+
+/** TLD -> URL base https do RDAP, a partir do dns.json da IANA. */
+export function mapaBootstrap(j: Json): Record<string, string> {
+  const mapa: Record<string, string> = {};
+  for (const servico of Array.isArray(j?.services) ? j.services : []) {
+    if (!Array.isArray(servico) || servico.length < 2 || !Array.isArray(servico[0]) || !Array.isArray(servico[1])) continue;
+    let base = servico[1].find((u: unknown) => typeof u === "string" && u.toLowerCase().startsWith("https://")) as
+      string | undefined;
+    if (!base) continue;
+    if (!base.endsWith("/")) base += "/";
+    for (const tld of servico[0]) {
+      if (typeof tld === "string" && tld.replace(/^\.+|\.+$/g, "")) mapa[tld.toLowerCase().replace(/^\.+|\.+$/g, "")] = base;
+    }
+  }
+  return mapa;
+}
+
+/** Esquece a tabela da IANA (usado pelos testes). */
+export function limparBootstrap(): void {
+  bootstrap = null;
+  bootstrapValeAte = 0;
+}
+
+/** URL do RDAP do domínio direto no registro do TLD; rdap.org se não souber. */
+async function urlRdapDominio(nome: string, prazo: number): Promise<string> {
+  if (bootstrap === null || Date.now() > bootstrapValeAte) {
+    carregandoBootstrap ??= (async () => {
+      const tempo = tempoAte(prazo, TEMPO_BOOTSTRAP);
+      const { dados } = tempo > 0 ? await buscarJson(URL_BOOTSTRAP, {}, tempo) : { dados: null };
+      const mapa = dados ? mapaBootstrap(dados) : {};
+      bootstrap = mapa;
+      bootstrapValeAte = Date.now() + (Object.keys(mapa).length ? VALIDADE_BOOTSTRAP : VALIDADE_FALHA_BOOTSTRAP);
+    })().finally(() => {
+      carregandoBootstrap = null;
+    });
+    await carregandoBootstrap;
+  }
+  const partes = nome.split(".");
+  for (let i = 1; i < partes.length; i++) {
+    const base = bootstrap?.[partes.slice(i).join(".")];
+    if (base) return `${base}domain/${nome}`;
+  }
+  return URL_RDAP_DOMINIO + nome;
+}
+
+/** www.loja.exemplo.com.br -> [www.loja.exemplo.com.br, loja.exemplo.com.br, exemplo.com.br, com.br]. */
+export function niveisDominio(alvo: string): string[] {
+  const partes = alvo.split(".");
+  return partes.slice(0, -1).map((_, i) => partes.slice(i).join(".")).slice(0, MAX_NIVEIS);
+}
+
+function temRegistro(j: Json): boolean {
+  return (Array.isArray(j?.events) ? j.events : []).some((e: Json) => EVENTOS_REGISTRO.includes(e?.eventAction));
+}
+
+/**
+ * RDAP do domínio. Subdomínio (www.exemplo.com) não tem registro próprio (404): sobe um
+ * nível por vez até achar o domínio registrado.
+ */
+export async function buscarRdapDominio(alvo: string, prazo = Date.now() + PRAZO_RDAP):
+  Promise<{ dados: Json | null; erro: string; registrado: string }> {
+  let erroAlvo = "";
+  const niveis = niveisDominio(alvo);
+  for (let i = 0; i < niveis.length; i++) {
+    const nome = niveis[i];
+    const { dados, erro } = await buscarRdap(await urlRdapDominio(nome, prazo), prazo);
+    if (dados) {
+      if (i === 0 || temRegistro(dados)) {
+        // O Registro.br responde até por www.exemplo.com.br; o ldhName diz o domínio de fato.
+        const ldh = String(dados.ldhName ?? "").toLowerCase().replace(/\.$/, "");
+        return { dados, erro: "", registrado: ldh && nome.endsWith(ldh) ? ldh : nome };
+      }
+      break; // chegou num sufixo público (com.br, co.uk): não é registro de ninguém
+    }
+    if (i === 0) erroAlvo = erro;
+    if (erro !== "HTTP 404") return { dados: null, erro, registrado: nome };
+  }
+  return { dados: null, erro: erroAlvo || "HTTP 404", registrado: alvo };
+}
+
+export function textoErroRdap(erro: string): string {
+  return erro === "HTTP 404" ? "não encontrado no registro (RDAP 404); pode não estar registrado"
+    : `RDAP indisponível: ${erro}`;
 }
 
 function juntarContatos(...listas: Contato[][]): Contato[] {
@@ -442,7 +582,8 @@ function juntarContatos(...listas: Contato[][]): Contato[] {
 }
 
 /** Titular pelo registro; se ele não traz (gTLD), pelo RDAP do registrador. */
-async function titularDoDominio(j: Json): Promise<{ titular: Titular | null; contatos: Contato[]; avisos: string[] }> {
+async function titularDoDominio(j: Json, prazo: number):
+  Promise<{ titular: Titular | null; contatos: Contato[]; avisos: string[] }> {
   const ent = registrante(j);
   let titular = ent ? resumoTitular(ent, fonte(j)) : null;
   let contatos = resumoContatos(j);
@@ -451,7 +592,8 @@ async function titularDoDominio(j: Json): Promise<{ titular: Titular | null; con
   let falhou = false;
   if (link) {
     const host = new URL(link).hostname;
-    const { dados, erro } = await buscaRegistrador(link);
+    const tempo = tempoAte(prazo, TEMPO_REGISTRADOR);
+    const { dados, erro } = tempo > 0 ? await buscaRegistrador(link, tempo) : { dados: null, erro: "Tempo esgotado" };
     if (!dados) {
       avisos.push(`Titular indisponível no registrador (${host}): ${erro}`);
       falhou = true;
@@ -509,13 +651,14 @@ export async function consultarWhois(texto: string): Promise<Relatorio> {
   let ips: string[];
   if (tipo === "dominio") {
     // RDAP do registro e, se preciso, do registrador, em paralelo com o DNS.
+    const prazo = Date.now() + PRAZO_RDAP;
     const registro = (async () => {
-      const r = await buscarJson(URL_RDAP_DOMINIO + alvo, { Accept: ACEITA_RDAP }, TEMPO_RDAP);
-      return { r, dono: r.dados ? await titularDoDominio(r.dados) : null };
+      const r = await buscarRdapDominio(alvo, prazo);
+      return { r, dono: r.dados ? await titularDoDominio(r.dados, prazo) : null };
     })();
     const [{ r: rdap, dono }, ...respostas] = await Promise.all([registro, ...TIPOS_DNS.map((t) => dns(alvo, t))]);
-    if (rdap.dados) rel.dominio = resumoRdapDominio(rdap.dados);
-    else rel.avisos.push(`WHOIS (RDAP) indisponível: ${rdap.erro}`);
+    if (rdap.dados) rel.dominio = { ...resumoRdapDominio(rdap.dados)!, registrado: rdap.registrado };
+    else rel.avisos.push(`WHOIS: ${textoErroRdap(rdap.erro)}`);
     if (dono) {
       rel.titular = dono.titular;
       rel.contatos = dono.contatos;
@@ -525,7 +668,7 @@ export async function consultarWhois(texto: string): Promise<Relatorio> {
     ips = [...rel.dns.A, ...rel.dns.AAAA];
     if (!ips.length) rel.avisos.push("Nenhum endereço (A/AAAA) encontrado para o domínio.");
   } else {
-    const rdap = await buscarJson(URL_RDAP_IP + alvo, { Accept: ACEITA_RDAP }, TEMPO_RDAP);
+    const rdap = await buscarRdap(URL_RDAP_IP + alvo, Date.now() + PRAZO_RDAP);
     if (rdap.dados) {
       rel.ip = resumoRdapIp(rdap.dados);
       const ent = registrante(rdap.dados);

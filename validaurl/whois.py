@@ -1,7 +1,8 @@
 """WHOIS (RDAP), DNS e geolocalização de um domínio ou IP.
 
-Mesma lógica de web/servidor/whois.ts. Fala com três serviços públicos e
-fixos: rdap.org (RDAP), Cloudflare DNS-over-HTTPS e ip-api.com (geolocalização).
+Mesma lógica de web/servidor/whois.ts. Fala com serviços públicos e fixos:
+tabela RDAP da IANA (data.iana.org) e o servidor RDAP do TLD que ela indica,
+rdap.org (reserva e IPs), Cloudflare DNS-over-HTTPS e ip-api.com (geolocalização).
 O endereço consultado nunca vira URL de requisição sem validação.
 
 Titular (dono): o registro de .br e de muitos ccTLDs já traz o titular. Nos
@@ -18,6 +19,8 @@ import ipaddress
 import json
 import re
 import socket
+import threading
+import time
 from dataclasses import asdict, dataclass, field
 
 import httpx
@@ -29,6 +32,22 @@ RE_DOMINIO = re.compile(r"^(?=.{4,253}$)(?!-)(?:[a-z0-9-]{1,63}\.)+[a-z]{2,63}$"
 # "WITHHELD FOR PRIVACY LLC", "redacted@nominet.uk"... O e-mail de encaminhamento
 # (xyz@withheldforprivacy.com) não casa e continua visível: ele chega ao titular.
 RE_OCULTO = re.compile(r"\b(?:redacted|withheld|not disclosed|non-public|data protected)\b", re.I)
+# Serviço de privacidade no lugar do dono (GoDaddy "Domains By Proxy", Name.com...): o valor
+# continua visível, mas o relatório avisa que não é o dono de verdade.
+RE_PROXY = re.compile(r"domains by proxy|registration private|privacy (?:service|protect)|domain protection services"
+                      r"|contact privacy|whois ?guard|perfect privacy|identity protect|private by design"
+                      r"|privacy ?guardian|whois ?privacy|domain privacy", re.I)
+# Só conta como domínio registrado o RDAP com data de registro ou de vencimento: sufixo
+# público (com.br, co.uk) também responde 200, mas sem essas datas.
+EVENTOS_REGISTRO = ("registration", "expiration")
+MAX_NIVEIS = 4  # www.loja.exemplo.com.br -> no máximo 4 consultas subindo nível
+PAUSA_NOVA_TENTATIVA = 0.8
+# Tabela oficial da IANA: qual servidor RDAP atende cada TLD. Com ela a consulta vai direto
+# ao registro (Verisign, Registro.br...), sem passar pelo rdap.org, que só aceita ~5 consultas
+# a cada 10 s por IP (429). Sem a tabela, ou sem o TLD nela, o rdap.org continua de reserva.
+URL_BOOTSTRAP = "https://data.iana.org/rdap/dns.json"
+VALIDADE_BOOTSTRAP = 24 * 3600
+VALIDADE_FALHA_BOOTSTRAP = 300
 RE_HOST_INTERNO = re.compile(r"\.(?:local|localhost|internal|intranet|lan|home|corp|arpa)$")
 PAPEIS_CONTATO = {"administrative": "administrativo", "technical": "técnico", "billing": "cobrança",
                   "abuse": "abuso"}
@@ -152,7 +171,7 @@ def _endereco(e: dict) -> tuple[str, str]:
     """(endereço, país). O adr tem 7 partes; a rua pode ser lista. Sem partes, usa o 'label'."""
     for params, valor in _campos(e, "adr"):
         partes = valor if isinstance(valor, list) else []
-        pais = _visivel(partes[6]) if len(partes) > 6 else ""
+        pais = (_visivel(partes[6]) if len(partes) > 6 else "") or _visivel(params.get("cc"))
         endereco = ", ".join(t for t in (_visivel(p) for p in partes[:6]) if t)
         if not endereco:
             endereco = ", ".join(t for t in (_visivel(x) for x in str(params.get("label", "")).splitlines()) if t)
@@ -188,8 +207,13 @@ def _oculto(e: dict) -> bool:
             return True
     vc = e.get("vcardArray")
     itens = vc[1] if isinstance(vc, list) and len(vc) > 1 and isinstance(vc[1], list) else []
-    return any(isinstance(c, list) and len(c) > 3 and c[0] in ("fn", "org", "adr", "tel", "email")
-               and RE_OCULTO.search(json.dumps(c[3], ensure_ascii=False)) for c in itens)
+    for c in itens:
+        if not (isinstance(c, list) and len(c) > 3 and c[0] in ("fn", "org", "adr", "tel", "email")):
+            continue
+        texto = json.dumps(c[3], ensure_ascii=False)
+        if RE_OCULTO.search(texto) or (c[0] in ("fn", "org") and RE_PROXY.search(texto)):
+            return True
+    return False
 
 
 def resumo_titular(e: dict, fonte: str) -> dict:
@@ -208,6 +232,16 @@ def resumo_titular(e: dict, fonte: str) -> dict:
         "oculto": _oculto(e),
         "fonte": fonte,
     }
+
+
+def texto_oculto(com_dados: bool, com_contato: bool) -> str:
+    """Aviso de privacidade do titular (mesmo texto na web)."""
+    texto = "Dados do titular ocultos por privacidade (LGPD/GDPR)."
+    if com_dados:
+        texto += " O que aparece acima pode ser do serviço de privacidade, não do dono."
+    if com_contato:
+        texto += " Para falar com o dono, use o formulário de contato."
+    return texto
 
 
 def tem_dados(titular: dict | None) -> bool:
@@ -324,6 +358,105 @@ def _buscar(cliente: httpx.Client, url: str, params: dict | None = None,
         return None, "resposta inválida"
 
 
+def _passageiro(erro: str) -> bool:
+    """Falha que costuma passar ao tentar de novo: rede/tempo, 429 (limite do rdap.org) e 5xx."""
+    if erro.startswith("HTTP "):
+        return erro == "HTTP 429" or erro.startswith("HTTP 5")
+    return erro != "resposta inválida"
+
+
+def _buscar_rdap(cliente: httpx.Client, url: str) -> tuple[dict | None, str]:
+    """GET do RDAP com uma nova tentativa em falha passageira."""
+    j, erro = _buscar(cliente, url, headers=CABECALHO_RDAP)
+    if j is None and _passageiro(erro):
+        time.sleep(PAUSA_NOVA_TENTATIVA)
+        j, erro = _buscar(cliente, url, headers=CABECALHO_RDAP)
+    return j, erro
+
+
+_bootstrap: dict[str, str] | None = None
+_bootstrap_vale_ate = 0.0
+_bootstrap_trava = threading.Lock()
+
+
+def mapa_bootstrap(j: dict) -> dict[str, str]:
+    """TLD -> URL base https do RDAP, a partir do dns.json da IANA."""
+    mapa: dict[str, str] = {}
+    for servico in j.get("services") or []:
+        if not (isinstance(servico, list) and len(servico) >= 2 and isinstance(servico[0], list)
+                and isinstance(servico[1], list)):
+            continue
+        base = next((u for u in servico[1] if isinstance(u, str) and u.lower().startswith("https://")), "")
+        if not base:
+            continue
+        base = base if base.endswith("/") else base + "/"
+        for tld in servico[0]:
+            if isinstance(tld, str) and tld.strip("."):
+                mapa[tld.lower().strip(".")] = base
+    return mapa
+
+
+def limpar_bootstrap() -> None:
+    """Esquece a tabela da IANA (usado pelos testes)."""
+    global _bootstrap, _bootstrap_vale_ate
+    with _bootstrap_trava:
+        _bootstrap, _bootstrap_vale_ate = None, 0.0
+
+
+def url_rdap_dominio(cliente: httpx.Client, nome: str) -> str:
+    """URL do RDAP do domínio direto no registro do TLD; rdap.org se não souber."""
+    global _bootstrap, _bootstrap_vale_ate
+    with _bootstrap_trava:
+        agora = time.monotonic()
+        if _bootstrap is None or agora > _bootstrap_vale_ate:
+            j, _ = _buscar(cliente, URL_BOOTSTRAP)
+            mapa = mapa_bootstrap(j) if isinstance(j, dict) else {}
+            _bootstrap = mapa
+            _bootstrap_vale_ate = agora + (VALIDADE_BOOTSTRAP if mapa else VALIDADE_FALHA_BOOTSTRAP)
+        mapa = _bootstrap
+    partes = nome.split(".")
+    for i in range(1, len(partes)):
+        base = mapa.get(".".join(partes[i:]))
+        if base:
+            return f"{base}domain/{nome}"
+    return URL_RDAP_DOMINIO.format(nome)
+
+
+def niveis_dominio(alvo: str) -> list[str]:
+    """www.loja.exemplo.com.br -> [www.loja.exemplo.com.br, loja.exemplo.com.br, exemplo.com.br, com.br]."""
+    partes = alvo.split(".")
+    return [".".join(partes[i:]) for i in range(len(partes) - 1)][:MAX_NIVEIS]
+
+
+def _tem_registro(j: dict) -> bool:
+    return any(isinstance(e, dict) and e.get("eventAction") in EVENTOS_REGISTRO for e in j.get("events") or [])
+
+
+def buscar_rdap_dominio(cliente: httpx.Client, alvo: str) -> tuple[dict | None, str, str]:
+    """RDAP do domínio. Subdomínio (www.exemplo.com) não tem registro próprio (404): sobe um
+    nível por vez até achar o domínio registrado. Devolve (json, erro, domínio consultado)."""
+    erro_alvo = ""
+    for i, nome in enumerate(niveis_dominio(alvo)):
+        j, erro = _buscar_rdap(cliente, url_rdap_dominio(cliente, nome))
+        if j is not None:
+            if i == 0 or _tem_registro(j):
+                # O Registro.br responde até por www.exemplo.com.br; o ldhName diz o domínio de fato.
+                ldh = str(j.get("ldhName") or "").lower().rstrip(".")
+                return j, "", ldh if ldh and nome.endswith(ldh) else nome
+            break  # chegou num sufixo público (com.br, co.uk): não é registro de ninguém
+        if i == 0:
+            erro_alvo = erro
+        if erro != "HTTP 404":
+            return None, erro, nome
+    return None, erro_alvo or "HTTP 404", alvo
+
+
+def texto_erro_rdap(erro: str) -> str:
+    if erro == "HTTP 404":
+        return "não encontrado no registro (RDAP 404); pode não estar registrado"
+    return f"RDAP indisponível: {erro}"
+
+
 def _dns(cliente: httpx.Client, nome: str, tipo: str) -> list[str]:
     j, _ = _buscar(cliente, URL_DOH, params={"name": nome, "type": tipo}, headers=CABECALHO_DOH)
     return dados_doh(j, tipo) if j else []
@@ -417,19 +550,20 @@ def consultar(texto: str, cliente: httpx.Client | None = None) -> Relatorio:
     try:
         rel = Relatorio(tipo, alvo)
         if tipo == "dominio":
-            j, erro = _buscar(cli, URL_RDAP_DOMINIO.format(alvo), headers=CABECALHO_RDAP)
+            j, erro, registrado = buscar_rdap_dominio(cli, alvo)
             if j:
                 rel.dominio = resumo_rdap_dominio(j)
+                rel.dominio["registrado"] = registrado
                 _titular_do_dominio(cli, rel, j)
             else:
-                rel.avisos.append(f"WHOIS (RDAP) indisponível: {erro}")
+                rel.avisos.append(f"WHOIS: {texto_erro_rdap(erro)}")
             for t in TIPOS_DNS:
                 rel.dns[t] = _dns(cli, alvo, t)
             ips = rel.dns["A"] + rel.dns["AAAA"]
             if not ips:
                 rel.avisos.append("Nenhum endereço (A/AAAA) encontrado para o domínio.")
         else:
-            j, erro = _buscar(cli, URL_RDAP_IP.format(alvo), headers=CABECALHO_RDAP)
+            j, erro = _buscar_rdap(cli, URL_RDAP_IP.format(alvo))
             if j:
                 rel.ip = resumo_rdap_ip(j)
                 ent = _registrante(j)

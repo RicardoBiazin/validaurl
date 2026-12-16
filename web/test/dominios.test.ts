@@ -71,6 +71,9 @@ test("verificarDominio: consulta RDAP e trata falhas", async () => {
   assert.equal(situacao(diasAte(r.expira, AGORA)), "atencao");
   const falhou = await verificarDominio("nao-existe.com.br");
   assert.equal(falhou.expira, null);
-  assert.match(falhou.erro, /RDAP indisponível/);
+  assert.match(falhou.erro, /não encontrado no registro \(RDAP 404\)/);
+  const www = await verificarDominio("www.exemplo.com.br");
+  assert.equal(www.dominio, "www.exemplo.com.br", "a lista continua com o nome digitado");
+  assert.equal(www.registrador, "Registro X", "vencimento é o de exemplo.com.br");
   await assert.rejects(verificarDominio("8.8.8.8"), /não um IP/);
 });
