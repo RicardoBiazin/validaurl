@@ -1,5 +1,7 @@
 # ValidaURL
 
+**Página da ferramenta:** https://biazin.com.br/ferramentas/validaurl/
+
 Confere se links respondem **OK (200)**. Há uma versão **desktop** (Windows, PySide6) e uma **web** (Netlify).
 
 - **Lista de URLs**: cole o texto ou abra um arquivo TXT, CSV, XLSX ou HTML. A lista pode ser salva em arquivo, e o programa a grava sozinho enquanto você digita: ela volta na próxima vez, mesmo que o Windows desligue com ele aberto.
